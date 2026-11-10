@@ -128,17 +128,17 @@ Local git and browsing:
 Commands requested during the Graphene Plus/Zero source work:
 
 ```bash
-cd /home/user/Downloads/codex/github/graphene-plus/android-source
+cd /path/to/graphene-plus/android-source
 repo init -u https://android.googlesource.com/platform/manifest -b android-12.1.0_r26
 mkdir -p .repo/local_manifests
-cp /home/user/Downloads/codex/github/graphene-plus/manifests/graphene-plus-android12.1.xml .repo/local_manifests/graphene-plus-android12.1.xml
+cp /path/to/graphene-plus/manifests/graphene-plus-android12.1.xml .repo/local_manifests/graphene-plus-android12.1.xml
 REPO_JOBS=4 repo sync -c -j4 frameworks/base
 ```
 
 Retry if the targeted sync stalls:
 
 ```bash
-cd /home/user/Downloads/codex/github/graphene-plus/android-source
+cd /path/to/graphene-plus/android-source
 repo sync -c -j1 --force-sync --no-clone-bundle --no-tags frameworks/base
 ```
 
