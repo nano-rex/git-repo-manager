@@ -4,10 +4,12 @@ set -euo pipefail
 SCRIPT_NAME="${0##*/}"
 CONFIG_FILE="${GITHUB_REPO_CONFIG:-$HOME/.config/git-repo-manager/github-config.env}"
 LEGACY_CONFIG_FILE="$HOME/.config/github-repo-manager/config.env"
-ACCOUNTS_DIR="${GITHUB_ACCOUNTS_DIR:-$HOME/.config/git-repo-manager/github-accounts}"
-ACTIVE_ACCOUNT_FILE="${ACCOUNTS_DIR}/.active"
 ACCOUNT_OPT=""
 ACCOUNT_NAME=""
+declare -A CFG=()
+CFG_SECTIONS=()
+ACCOUNT_KEYS=( GITHUB_TOKEN GITHUB_TOKEN_FILE GITHUB_OWNER GITHUB_OWNER_TYPE )
+CONFIG_KEYS=( "${ACCOUNT_KEYS[@]}" DEFAULT_VISIBILITY DEFAULT_BRANCH ACTIVE_ACCOUNT )
 DEFAULT_BRANCH_FALLBACK="main"
 ASSUME_YES=0
 ASKPASS_FILE=""
@@ -64,17 +66,18 @@ Config:
   Config file defaults to ~/.config/git-repo-manager/github-config.env
   (override with GITHUB_REPO_CONFIG=/path/to/file)
 
-Accounts (several tokens; the base config is the account "default"):
+Accounts (all kept in the config file: the top is the account "default",
+each further account is a [name] section):
   accounts                List accounts; * marks the one in use.
   account-add <name> <owner> [--org] [--token-file <path>]
                           Add an account. Without --token-file the token is
                           read from stdin (hidden prompt on a terminal).
-  account-use <name>      Make <name> the active account ("default" = base config).
+  account-use <name>      Make <name> the active account (ACTIVE_ACCOUNT line).
   account-remove <name> [--yes]
-                          Delete an account file.
+                          Delete an account's section.
   whoami                  Show the selected account and the token's GitHub login.
   -a, --account <name>    Use <name> for this one command (any position).
-  Selection order: --account, then GITHUB_ACCOUNT, then account-use, then default.
+  Selection order: --account, then GITHUB_ACCOUNT, then ACTIVE_ACCOUNT, then default.
 
 Commands:
   list                    List repos for the configured owner.
@@ -135,7 +138,8 @@ write_config_template() {
   mkdir -p "$(dirname "$path")"
   cat >"$path" <<'CFG'
 # GitHub repo manager config
-# Fill these values in before using the script.
+# Fill these values in before using the script. The file is read as
+# KEY="value" lines, not run as shell code; $HOME and a leading ~ expand.
 
 # Personal access token with repo permissions.
 GITHUB_TOKEN=""
@@ -154,6 +158,20 @@ DEFAULT_VISIBILITY="public"
 
 # Default branch name used when initializing a local git repo.
 DEFAULT_BRANCH="main"
+
+# Account used when no --account or GITHUB_ACCOUNT is given
+# (set by 'account-use'; empty = the settings above, "default").
+# ACTIVE_ACCOUNT="work"
+
+# More accounts: one [name] section each, below everything else. A section
+# needs its own token and owner; DEFAULT_VISIBILITY and DEFAULT_BRANCH carry
+# over from the top unless the section sets them.
+#
+# [work]
+# GITHUB_TOKEN_FILE="$HOME/work_token.txt"
+# GITHUB_OWNER="my-company"
+# GITHUB_OWNER_TYPE="org"
+# DEFAULT_VISIBILITY="private"
 CFG
   chmod 600 "$path" 2>/dev/null || true
   printf 'Wrote config template to %s\n' "$path"
@@ -171,11 +189,77 @@ valid_account_name() {
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
 }
 
-account_file() {
-  printf '%s/%s.env\n' "$ACCOUNTS_DIR" "$1"
+is_config_key() {
+  local key="$1" known
+
+  for known in "${CONFIG_KEYS[@]}"; do
+    [[ "$key" == "$known" ]] && return 0
+  done
+  return 1
 }
 
-# --account, then GITHUB_ACCOUNT, then the account-use choice, then "default".
+# Turn the right-hand side of KEY=value into the value: strip one pair of
+# quotes or a trailing " # comment", and expand $HOME, ${HOME} and a leading ~.
+config_value() {
+  local raw="$1" value
+
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  if [[ "$raw" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]]; then
+    value="${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+    value="${BASH_REMATCH[1]}"
+  else
+    value="${raw%%[[:space:]]#*}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
+  value="${value//\$\{HOME\}/$HOME}"
+  value="${value//\$HOME/$HOME}"
+  [[ "$value" == "~" || "$value" == "~/"* ]] && value="${HOME}${value:1}"
+  printf '%s' "$value"
+}
+
+# Read the config into CFG["<section>|KEY"]; the top of the file is section ""
+# (the account "default"). The file is parsed, never sourced.
+parse_config() {
+  local file="$1"
+  local section="" line lineno=0 key
+
+  CFG=()
+  CFG_SECTIONS=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*\[([^]]*)\][[:space:]]*$ ]]; then
+      section="${BASH_REMATCH[1]}"
+      valid_account_name "$section" && [[ "$section" != "default" ]] \
+        || die "$file:$lineno: invalid account section [$section]"
+      [[ -z "${CFG["$section|"]+x}" ]] || die "$file:$lineno: duplicate section [$section]"
+      CFG["$section|"]=1
+      CFG_SECTIONS+=( "$section" )
+      continue
+    fi
+    # The line may hold a token, so errors name the line number, not its text.
+    [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] \
+      || die "$file:$lineno: expected KEY=\"value\" or [account]"
+    key="${BASH_REMATCH[2]}"
+    if ! is_config_key "$key"; then
+      err "$file:$lineno: ignoring unknown setting $key"
+      continue
+    fi
+    if [[ -n "$section" && "$key" == "ACTIVE_ACCOUNT" ]]; then
+      err "$file:$lineno: ACTIVE_ACCOUNT belongs at the top of the file; ignored in [$section]"
+      continue
+    fi
+    CFG["$section|$key"]="$(config_value "${BASH_REMATCH[3]}")"
+  done <"$file"
+}
+
+account_exists() {
+  [[ "$1" == "default" || -n "${CFG["$1|"]+x}" ]]
+}
+
+# --account, then GITHUB_ACCOUNT, then ACTIVE_ACCOUNT in the config, then "default".
 selected_account() {
   local name=""
 
@@ -183,41 +267,53 @@ selected_account() {
     name="$ACCOUNT_OPT"
   elif [[ -n "${GITHUB_ACCOUNT:-}" ]]; then
     name="$GITHUB_ACCOUNT"
-  elif [[ -r "$ACTIVE_ACCOUNT_FILE" ]]; then
-    name="$(head -n 1 "$ACTIVE_ACCOUNT_FILE" | tr -d '[:space:]')"
+  else
+    name="${CFG["|ACTIVE_ACCOUNT"]:-}"
   fi
   printf '%s\n' "${name:-default}"
 }
 
-# Source the base config, then the selected account file on top of it. An
-# account file replaces the token and owner settings entirely, so a token from
-# the base config is never paired with another account's owner. Shared
-# settings such as DEFAULT_BRANCH carry over unless the account sets them.
-# $1 = 1 when the base config must exist.
+# Set shell variables from one section; only keys present there are set.
+apply_section() {
+  local section="$1" key
+
+  for key in "${CONFIG_KEYS[@]}"; do
+    [[ "$key" == "ACTIVE_ACCOUNT" ]] && continue
+    if [[ -n "${CFG["$section|$key"]+x}" ]]; then
+      printf -v "$key" '%s' "${CFG["$section|$key"]}"
+    fi
+  done
+}
+
+# Apply the top of the config, then the selected account's section. A section
+# replaces the token and owner settings entirely, so the default token is
+# never paired with another account's owner; DEFAULT_VISIBILITY and
+# DEFAULT_BRANCH carry over unless the section sets them.
+# $1 = 1 when the config file must exist.
 source_config_layers() {
   local strict="$1"
-  local file
+  local key
 
   use_legacy_config_if_needed
+  if [[ -f "$CONFIG_FILE" ]]; then
+    parse_config "$CONFIG_FILE"
+  elif [[ "$strict" == "1" ]]; then
+    die "Missing config: $CONFIG_FILE. Run '$SCRIPT_NAME init-config'."
+  fi
+
   ACCOUNT_NAME="$(selected_account)"
   if [[ "$ACCOUNT_NAME" != "default" ]]; then
     valid_account_name "$ACCOUNT_NAME" || die "Invalid account name: $ACCOUNT_NAME"
-    file="$(account_file "$ACCOUNT_NAME")"
-    [[ -f "$file" ]] || die "Unknown account: $ACCOUNT_NAME (see '$SCRIPT_NAME accounts')"
+    account_exists "$ACCOUNT_NAME" \
+      || die "Unknown account: $ACCOUNT_NAME (no [$ACCOUNT_NAME] in $CONFIG_FILE; see '$SCRIPT_NAME accounts')"
   fi
 
-  if [[ -f "$CONFIG_FILE" ]]; then
-    # shellcheck disable=SC1090
-    source "$CONFIG_FILE"
-  elif [[ "$strict" == "1" && "$ACCOUNT_NAME" == "default" ]]; then
-    die "Missing config: $CONFIG_FILE. Run '$SCRIPT_NAME init-config' or '$SCRIPT_NAME account-add'."
-  fi
-
+  apply_section ""
   if [[ "$ACCOUNT_NAME" != "default" ]]; then
-    unset GITHUB_TOKEN GITHUB_TOKEN_FILE GITHUB_OWNER GITHUB_OWNER_TYPE
-    # shellcheck disable=SC1090
-    source "$file"
-    CONFIG_FILE="$file"
+    for key in "${ACCOUNT_KEYS[@]}"; do
+      unset "$key"
+    done
+    apply_section "$ACCOUNT_NAME"
     err "# account ${ACCOUNT_NAME} (${GITHUB_OWNER:-no owner})"
   fi
 }
@@ -225,70 +321,96 @@ source_config_layers() {
 load_config() {
   source_config_layers 1
   if [[ -z "${GITHUB_TOKEN:-}" && -n "${GITHUB_TOKEN_FILE:-}" ]]; then
-    GITHUB_TOKEN_FILE="${GITHUB_TOKEN_FILE/#\~/$HOME}"
     [[ -r "$GITHUB_TOKEN_FILE" ]] || die "Token file is not readable: $GITHUB_TOKEN_FILE"
     GITHUB_TOKEN="$(tr -d '\r\n' < "$GITHUB_TOKEN_FILE")"
   fi
-  : "${GITHUB_TOKEN:?GITHUB_TOKEN or GITHUB_TOKEN_FILE is required in $CONFIG_FILE}"
-  : "${GITHUB_OWNER:?GITHUB_OWNER is required in $CONFIG_FILE}"
+  : "${GITHUB_TOKEN:?GITHUB_TOKEN or GITHUB_TOKEN_FILE is required for account $ACCOUNT_NAME in $CONFIG_FILE}"
+  : "${GITHUB_OWNER:?GITHUB_OWNER is required for account $ACCOUNT_NAME in $CONFIG_FILE}"
   GITHUB_OWNER_TYPE="${GITHUB_OWNER_TYPE:-user}"
   DEFAULT_VISIBILITY="${DEFAULT_VISIBILITY:-public}"
   DEFAULT_BRANCH="${DEFAULT_BRANCH:-$DEFAULT_BRANCH_FALLBACK}"
 }
 
-# Print "name<TAB>owner<TAB>type<TAB>token source" for one config file without
-# ever printing the token itself.
+# One accounts row, never showing the token itself.
 describe_account() {
-  local name="$1"
-  local file="$2"
+  local name="$1" section="$1"
+  local token_source="missing" token_file
 
-  (
-    unset GITHUB_TOKEN GITHUB_TOKEN_FILE GITHUB_OWNER GITHUB_OWNER_TYPE
-    # shellcheck disable=SC1090
-    source "$file" >/dev/null 2>&1 || true
-    local source="missing"
-    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-      source="inline"
-    elif [[ -n "${GITHUB_TOKEN_FILE:-}" ]]; then
-      source="file ${GITHUB_TOKEN_FILE}"
-      [[ -r "${GITHUB_TOKEN_FILE/#\~/$HOME}" ]] || source+=" (unreadable)"
-    fi
-    printf '%s\t%s\t%s\t%s\n' "$name" "${GITHUB_OWNER:--}" "${GITHUB_OWNER_TYPE:-user}" "$source"
-  )
+  [[ "$name" == "default" ]] && section=""
+  token_file="${CFG["$section|GITHUB_TOKEN_FILE"]:-}"
+  if [[ -n "${CFG["$section|GITHUB_TOKEN"]:-}" ]]; then
+    token_source="inline"
+  elif [[ -n "$token_file" ]]; then
+    token_source="file $token_file"
+    [[ -r "$token_file" ]] || token_source+=" (unreadable)"
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$name" "${CFG["$section|GITHUB_OWNER"]:--}" \
+    "${CFG["$section|GITHUB_OWNER_TYPE"]:-user}" "$token_source"
 }
 
 list_accounts() {
-  local current file name
+  local current name owner type token_source mark
 
   use_legacy_config_if_needed
+  [[ -f "$CONFIG_FILE" ]] || die "Missing config: $CONFIG_FILE. Run '$SCRIPT_NAME init-config'."
+  parse_config "$CONFIG_FILE"
   current="$(selected_account)"
   printf '  %-16s %-24s %-5s %s\n' "ACCOUNT" "OWNER" "TYPE" "TOKEN"
-  {
-    if [[ -f "$CONFIG_FILE" ]]; then
-      describe_account default "$CONFIG_FILE"
-    else
-      printf 'default\t(no %s)\t-\t-\n' "$CONFIG_FILE"
-    fi
-    if [[ -d "$ACCOUNTS_DIR" ]]; then
-      for file in "$ACCOUNTS_DIR"/*.env; do
-        [[ -f "$file" ]] || continue
-        name="$(basename "$file" .env)"
-        describe_account "$name" "$file"
-      done
-    fi
-  } | while IFS=$'\t' read -r name owner type source; do
-    local mark=" "
+  for name in default "${CFG_SECTIONS[@]}"; do
+    IFS=$'\t' read -r name owner type token_source < <(describe_account "$name")
+    mark=" "
     [[ "$name" == "$current" ]] && mark="*"
-    printf '%s %-16s %-24s %-5s %s\n' "$mark" "$name" "$owner" "$type" "$source"
+    printf '%s %-16s %-24s %-5s %s\n' "$mark" "$name" "$owner" "$type" "$token_source"
   done
-  if [[ "$current" != "default" && ! -f "$(account_file "$current")" ]]; then
-    err "Warning: selected account '$current' has no file in $ACCOUNTS_DIR"
+  printf 'Config: %s\n' "$CONFIG_FILE"
+  account_exists "$current" || err "Warning: selected account '$current' has no [$current] section"
+}
+
+# Replace the config with the text on stdin, keeping its permissions.
+replace_config() {
+  local tmp
+
+  tmp="$(mktemp "${CONFIG_FILE}.XXXXXX")"
+  TMP_PATHS+=( "$tmp" )
+  cat >"$tmp"
+  chmod --reference="$CONFIG_FILE" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+  mv -f "$tmp" "$CONFIG_FILE"
+}
+
+# Print the config with the [name] section removed ("" = none), and the top
+# ACTIVE_ACCOUNT line set to $2 (empty = removed).
+rewrite_config() {
+  local drop="$1" active="$2"
+  local section="" line done_active=0 skipping=0
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*\[([^]]*)\][[:space:]]*$ ]]; then
+      if [[ -z "$section" && "$done_active" == "0" && -n "$active" ]]; then
+        printf 'ACTIVE_ACCOUNT="%s"\n\n' "$active"
+        done_active=1
+      fi
+      section="${BASH_REMATCH[1]}"
+      skipping=0
+      [[ -n "$drop" && "$section" == "$drop" ]] && skipping=1
+    fi
+    [[ "$skipping" == "1" ]] && continue
+    if [[ -z "$section" && "$line" =~ ^[[:space:]]*(export[[:space:]]+)?ACTIVE_ACCOUNT= ]]; then
+      if [[ "$done_active" == "0" && -n "$active" ]]; then
+        printf 'ACTIVE_ACCOUNT="%s"\n' "$active"
+        done_active=1
+      fi
+      continue
+    fi
+    printf '%s\n' "$line"
+  done <"$CONFIG_FILE"
+  if [[ "$done_active" == "0" && -n "$active" ]]; then
+    printf '\nACTIVE_ACCOUNT="%s"\n' "$active"
   fi
 }
 
 add_account() {
   local name="" owner="" owner_type="user" token_file="" token=""
-  local file arg
+  local arg
 
   while [[ $# -gt 0 ]]; do
     arg="$1"
@@ -314,14 +436,21 @@ add_account() {
 
   [[ -n "$name" && -n "$owner" ]] || die "Usage: $SCRIPT_NAME account-add <name> <owner> [--org] [--token-file <path>]"
   valid_account_name "$name" || die "Invalid account name: $name (letters, digits, . _ -)"
-  [[ "$name" != "default" ]] || die "'default' is the base config ($CONFIG_FILE); edit that file instead"
+  [[ "$name" != "default" ]] || die "'default' is the top of $CONFIG_FILE; edit it there"
   [[ "$owner" =~ ^[A-Za-z0-9-]+$ ]] || die "Invalid GitHub owner: $owner"
-  file="$(account_file "$name")"
-  [[ ! -e "$file" ]] || die "Account already exists: $file (remove it first)"
+
+  use_legacy_config_if_needed
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    mkdir -p "$(dirname "$CONFIG_FILE")"
+    ( umask 077; printf '# GitHub repo manager config (see %s init-config for all settings)\n' "$SCRIPT_NAME" >"$CONFIG_FILE" )
+  fi
+  parse_config "$CONFIG_FILE"
+  account_exists "$name" && die "Account already exists: [$name] in $CONFIG_FILE"
 
   if [[ -n "$token_file" ]]; then
     token_file="$(realpath -m -- "${token_file/#\~/$HOME}")"
     [[ -r "$token_file" ]] || die "Token file is not readable: $token_file"
+    [[ "$token_file" != *[\"\'$'\n']* ]] || die "Token file path must not contain quotes"
   else
     if [[ -t 0 ]]; then
       read -rs -p "Token for ${name} (input hidden, empty to fill in later): " token
@@ -329,33 +458,25 @@ add_account() {
     else
       IFS= read -r token || true
     fi
-    token="$(printf '%s' "$token" | tr -d '\r\n[:space:]')"
+    token="$(printf '%s' "$token" | tr -d '[:space:]')"
+    [[ -z "$token" || "$token" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Token has unexpected characters"
   fi
 
-  mkdir -p "$ACCOUNTS_DIR"
-  chmod 700 "$ACCOUNTS_DIR" 2>/dev/null || true
-  (
-    umask 077
-    {
-      printf '# GitHub repo manager account: %s\n' "$name"
-      printf '# Settings not given here (DEFAULT_VISIBILITY, DEFAULT_BRANCH) come from\n'
-      printf '# the base config. Set GITHUB_TOKEN or GITHUB_TOKEN_FILE.\n\n'
-      printf 'GITHUB_TOKEN=%q\n' "$token"
-      if [[ -n "$token_file" ]]; then
-        printf 'GITHUB_TOKEN_FILE=%q\n' "$token_file"
-      else
-        printf '# GITHUB_TOKEN_FILE="/path/to/token.txt"\n'
-      fi
-      printf 'GITHUB_OWNER=%q\n' "$owner"
-      printf 'GITHUB_OWNER_TYPE=%q\n' "$owner_type"
-      printf '# DEFAULT_VISIBILITY="private"\n'
-      printf '# DEFAULT_BRANCH="main"\n'
-    } >"$file"
-  )
-  chmod 600 "$file" 2>/dev/null || true
-  printf 'Added account %s (%s %s) in %s\n' "$name" "$owner_type" "$owner" "$file"
+  {
+    cat "$CONFIG_FILE"
+    [[ -z "$(tail -c 1 "$CONFIG_FILE")" ]] || printf '\n'
+    printf '\n[%s]\n' "$name"
+    if [[ -n "$token_file" ]]; then
+      printf 'GITHUB_TOKEN_FILE="%s"\n' "$token_file"
+    else
+      printf 'GITHUB_TOKEN="%s"\n' "$token"
+    fi
+    printf 'GITHUB_OWNER="%s"\n' "$owner"
+    printf 'GITHUB_OWNER_TYPE="%s"\n' "$owner_type"
+  } | replace_config
+  printf 'Added account [%s] (%s %s) to %s\n' "$name" "$owner_type" "$owner" "$CONFIG_FILE"
   if [[ -z "$token" && -z "$token_file" ]]; then
-    printf 'No token given: set GITHUB_TOKEN or GITHUB_TOKEN_FILE in %s\n' "$file"
+    printf 'No token given: set GITHUB_TOKEN or GITHUB_TOKEN_FILE under [%s]\n' "$name"
   fi
   printf "Switch with '%s account-use %s' or run one command with '--account %s'\n" "$SCRIPT_NAME" "$name" "$name"
 }
@@ -363,13 +484,15 @@ add_account() {
 use_account() {
   local name="$1"
 
-  if [[ "$name" == "default" ]]; then
-    rm -f "$ACTIVE_ACCOUNT_FILE"
-  else
+  use_legacy_config_if_needed
+  [[ -f "$CONFIG_FILE" ]] || die "Missing config: $CONFIG_FILE. Run '$SCRIPT_NAME init-config'."
+  parse_config "$CONFIG_FILE"
+  if [[ "$name" != "default" ]]; then
     valid_account_name "$name" || die "Invalid account name: $name"
-    [[ -f "$(account_file "$name")" ]] || die "Unknown account: $name (see '$SCRIPT_NAME accounts')"
-    mkdir -p "$ACCOUNTS_DIR"
-    printf '%s\n' "$name" >"$ACTIVE_ACCOUNT_FILE"
+    account_exists "$name" || die "Unknown account: $name (see '$SCRIPT_NAME accounts')"
+    rewrite_config "" "$name" | replace_config
+  else
+    rewrite_config "" "" | replace_config
   fi
   printf 'Active account: %s\n' "$name"
   if [[ -n "${GITHUB_ACCOUNT:-}" ]]; then
@@ -379,23 +502,26 @@ use_account() {
 
 remove_account() {
   local name="$1"
-  local file confirm
+  local confirm active
 
-  [[ "$name" != "default" ]] || die "Refusing to remove the base config; delete $CONFIG_FILE by hand"
+  [[ "$name" != "default" ]] || die "Refusing to remove the default account (the top of $CONFIG_FILE)"
   valid_account_name "$name" || die "Invalid account name: $name"
-  file="$(account_file "$name")"
-  [[ -f "$file" ]] || die "Unknown account: $name"
+  use_legacy_config_if_needed
+  [[ -f "$CONFIG_FILE" ]] || die "Missing config: $CONFIG_FILE"
+  parse_config "$CONFIG_FILE"
+  account_exists "$name" || die "Unknown account: $name"
 
   if [[ "$ASSUME_YES" != "1" ]]; then
-    printf 'Type %s to remove the account (the token file it points to is kept): ' "$name" >&2
+    printf 'Type %s to remove its section from %s (a token file it points to is kept): ' "$name" "$CONFIG_FILE" >&2
     read -r confirm
     [[ "$confirm" == "$name" ]] || die "Removal cancelled"
   fi
-  rm -f "$file"
-  if [[ -r "$ACTIVE_ACCOUNT_FILE" && "$(head -n 1 "$ACTIVE_ACCOUNT_FILE" | tr -d '[:space:]')" == "$name" ]]; then
-    rm -f "$ACTIVE_ACCOUNT_FILE"
+  active="${CFG["|ACTIVE_ACCOUNT"]:-}"
+  if [[ "$active" == "$name" ]]; then
+    rewrite_config "$name" "" | replace_config
     printf 'Removed account %s; active account is now default\n' "$name"
   else
+    rewrite_config "$name" "$active" | replace_config
     printf 'Removed account %s\n' "$name"
   fi
 }
@@ -406,7 +532,7 @@ whoami_account() {
   login="$(gh_api GET "https://api.github.com/user" \
     | python3 -c 'import json, sys; print(json.load(sys.stdin).get("login", ""))')"
   printf 'account %s\n' "$ACCOUNT_NAME"
-  printf 'config  %s\n' "$CONFIG_FILE"
+  printf 'config  %s%s\n' "$CONFIG_FILE" "$([[ "$ACCOUNT_NAME" == default ]] || printf ' [%s]' "$ACCOUNT_NAME")"
   printf 'owner   %s (%s)\n' "$GITHUB_OWNER" "$GITHUB_OWNER_TYPE"
   printf 'login   %s\n' "$login"
   if [[ "$GITHUB_OWNER_TYPE" == "user" && "${login,,}" != "${GITHUB_OWNER,,}" ]]; then
@@ -800,11 +926,8 @@ PY
 # SSH remotes work without one.
 try_load_config() {
   source_config_layers 0
-  if [[ -z "${GITHUB_TOKEN:-}" && -n "${GITHUB_TOKEN_FILE:-}" ]]; then
-    GITHUB_TOKEN_FILE="${GITHUB_TOKEN_FILE/#\~/$HOME}"
-    if [[ -r "${GITHUB_TOKEN_FILE}" ]]; then
-      GITHUB_TOKEN="$(tr -d '\r\n' < "$GITHUB_TOKEN_FILE")"
-    fi
+  if [[ -z "${GITHUB_TOKEN:-}" && -n "${GITHUB_TOKEN_FILE:-}" && -r "${GITHUB_TOKEN_FILE}" ]]; then
+    GITHUB_TOKEN="$(tr -d '\r\n' < "$GITHUB_TOKEN_FILE")"
   fi
   GITHUB_TOKEN="${GITHUB_TOKEN:-}"
   GITHUB_OWNER="${GITHUB_OWNER:-}"

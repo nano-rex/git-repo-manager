@@ -64,7 +64,7 @@ Instead of storing the token in the config, set `GITHUB_TOKEN_FILE` to a
 readable token file. The token is used for API and Git authentication but is
 never written into the remote URL.
 
-3. Optional: add more GitHub accounts (see [Multiple GitHub accounts](#multiple-github-accounts)).
+3. Optional: add more GitHub accounts as `[name]` sections in the same file (see [Multiple GitHub accounts](#multiple-github-accounts)).
 
 4. Make sure the script is executable:
 
@@ -75,8 +75,32 @@ chmod +x github-manager.sh
 ## Multiple GitHub accounts
 
 `github-manager.sh` can hold several GitHub tokens and switch between them.
-The base config (`github-config.env`) is the account named `default`; every
-other account is a file in `~/.config/git-repo-manager/github-accounts/`.
+All accounts live in `github-config.env`: the settings at the top are the
+account named `default`, and each further account is a `[name]` section.
+
+```bash
+# Personal account (default)
+GITHUB_TOKEN="github_pat_..."
+GITHUB_OWNER="my-user"
+GITHUB_OWNER_TYPE="user"
+DEFAULT_VISIBILITY="public"
+DEFAULT_BRANCH="main"
+
+# Account used when none is given on the command line (set by account-use)
+ACTIVE_ACCOUNT="work"
+
+[work]
+GITHUB_TOKEN_FILE="$HOME/work_token.txt"
+GITHUB_OWNER="my-company"
+GITHUB_OWNER_TYPE="org"
+DEFAULT_VISIBILITY="private"
+
+[side]
+GITHUB_TOKEN="github_pat_..."
+GITHUB_OWNER="my-other-user"
+```
+
+You can edit the file by hand or use the commands:
 
 ```bash
 # token from a file (the path is stored, not the token)
@@ -85,25 +109,30 @@ other account is a file in `~/.config/git-repo-manager/github-accounts/`.
 ./github-manager.sh account-add side my-other-user < ~/side_token.txt
 
 ./github-manager.sh accounts              # list; * marks the account in use
-./github-manager.sh account-use work      # switch the active account
+./github-manager.sh account-use work      # switch (writes ACTIVE_ACCOUNT)
 ./github-manager.sh whoami                # show account, owner, and the token's login
 ./github-manager.sh --account side list   # use another account for one command
 ./github-manager.sh push ~/src/app -a side
-./github-manager.sh account-use default   # back to the base config
+./github-manager.sh account-use default   # back to the top settings
 ./github-manager.sh account-remove side --yes
 ```
 
 The account is chosen in this order: `-a`/`--account <name>` (anywhere on the
-command line), then the `GITHUB_ACCOUNT` environment variable, then the
-`account-use` choice, then `default`. Each command run with a non-default
-account prints `# account <name> (<owner>)` to stderr.
+command line), then the `GITHUB_ACCOUNT` environment variable, then
+`ACTIVE_ACCOUNT` in the config, then `default`. Each command run with a
+non-default account prints `# account <name> (<owner>)` to stderr.
 
-An account file sets `GITHUB_TOKEN` or `GITHUB_TOKEN_FILE`, `GITHUB_OWNER`, and
-`GITHUB_OWNER_TYPE`; these never fall back to the base config, so one
-account's token is never used with another account's owner.
-`DEFAULT_VISIBILITY` and `DEFAULT_BRANCH` come from the base config unless the
-account file sets them. Account files are created with mode 600. Set
-`GITHUB_ACCOUNTS_DIR` to keep them somewhere else.
+A section must set its own `GITHUB_TOKEN` or `GITHUB_TOKEN_FILE` and
+`GITHUB_OWNER` (`GITHUB_OWNER_TYPE` defaults to `user`); these never fall back
+to the top of the file, so one account's token is never used with another
+account's owner. `DEFAULT_VISIBILITY` and `DEFAULT_BRANCH` carry over from the
+top unless the section sets them.
+
+The config is read as `KEY="value"` lines rather than run as shell code:
+quotes and trailing `# comments` are stripped, and `$HOME`, `${HOME}`, and a
+leading `~` expand. Lines that are neither settings, comments, nor `[name]`
+headers are reported by line number (their text is not printed, since it may
+hold a token).
 
 ## Commands
 
