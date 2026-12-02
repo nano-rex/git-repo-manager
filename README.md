@@ -64,11 +64,46 @@ Instead of storing the token in the config, set `GITHUB_TOKEN_FILE` to a
 readable token file. The token is used for API and Git authentication but is
 never written into the remote URL.
 
-3. Make sure the script is executable:
+3. Optional: add more GitHub accounts (see [Multiple GitHub accounts](#multiple-github-accounts)).
+
+4. Make sure the script is executable:
 
 ```bash
 chmod +x github-manager.sh
 ```
+
+## Multiple GitHub accounts
+
+`github-manager.sh` can hold several GitHub tokens and switch between them.
+The base config (`github-config.env`) is the account named `default`; every
+other account is a file in `~/.config/git-repo-manager/github-accounts/`.
+
+```bash
+# token from a file (the path is stored, not the token)
+./github-manager.sh account-add work my-company --org --token-file ~/work_token.txt
+# token from stdin (hidden prompt when run in a terminal)
+./github-manager.sh account-add side my-other-user < ~/side_token.txt
+
+./github-manager.sh accounts              # list; * marks the account in use
+./github-manager.sh account-use work      # switch the active account
+./github-manager.sh whoami                # show account, owner, and the token's login
+./github-manager.sh --account side list   # use another account for one command
+./github-manager.sh push ~/src/app -a side
+./github-manager.sh account-use default   # back to the base config
+./github-manager.sh account-remove side --yes
+```
+
+The account is chosen in this order: `-a`/`--account <name>` (anywhere on the
+command line), then the `GITHUB_ACCOUNT` environment variable, then the
+`account-use` choice, then `default`. Each command run with a non-default
+account prints `# account <name> (<owner>)` to stderr.
+
+An account file sets `GITHUB_TOKEN` or `GITHUB_TOKEN_FILE`, `GITHUB_OWNER`, and
+`GITHUB_OWNER_TYPE`; these never fall back to the base config, so one
+account's token is never used with another account's owner.
+`DEFAULT_VISIBILITY` and `DEFAULT_BRANCH` come from the base config unless the
+account file sets them. Account files are created with mode 600. Set
+`GITHUB_ACCOUNTS_DIR` to keep them somewhere else.
 
 ## Commands
 
@@ -79,6 +114,7 @@ chmod +x github-manager.sh
 ./github-manager.sh rename /home/user/github/myapp myapp-new
 ./github-manager.sh sync-name /home/user/github/myapp
 ./github-manager.sh private myapp
+./github-manager.sh public myapp
 ./github-manager.sh verify myapp
 ./github-manager.sh delete myapp --yes
 ```
@@ -105,7 +141,7 @@ Local git and browsing:
 - `push` ensures the repo exists, sets `origin`, and pushes the current branch
 - `rename` renames the remote repo and updates local `origin`
 - `sync-name` renames the remote repo to match the local folder name
-- `private` changes an existing repository to private
+- `private` / `public` change the visibility of an existing repository
 - `verify` prints the repository identity, visibility, and URL
 - `delete` asks for confirmation unless `--yes` is passed
 - `clone` accepts a repo name (under `GITHUB_OWNER`), `owner/repo`, or any Git URL, plus an optional target dir and branch
