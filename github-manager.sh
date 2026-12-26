@@ -85,6 +85,11 @@ Commands:
                           Create a repo and point a local folder at it.
   push <dir> [repo] [branch] [visibility]
                           Ensure repo exists, point the local folder at it, and push.
+  publish-copy <dir> [repo] [--dry-run] [--force]
+                          Push a cleaned copy of a folder's history to the
+                          selected account (own author, files left out, text
+                          replaced), by the rules in copies/<owner>/<repo>.conf
+                          beside the config file. The folder is not changed.
   rename <dir> <new-repo>  Rename the GitHub repo and sync local origin.
   sync-name <dir>         Rename the GitHub repo to match the local folder name.
   private <repo>           Set an existing repository to private.
@@ -1168,6 +1173,265 @@ print("Total: %d" % len(releases))
 '
 }
 
+# ---- cleaned copies ---------------------------------------------------------
+
+copy_rules_file() {
+  printf '%s/copies/%s/%s.conf\n' "$(dirname "$CONFIG_FILE")" "$GITHUB_OWNER" "$1"
+}
+
+write_copy_rules_template() {
+  local path="$1"
+
+  mkdir -p "$(dirname "$path")"
+  cat >"$path" <<'RULES'
+# Rules for a cleaned copy (publish-copy). KEY="value" lines; all are optional,
+# and AUTHOR_FROM, DROP, and REPLACE can be given more than once.
+# The same rules always give the same commits: changing them later rewrites the
+# copy's history, which then needs --force once.
+
+# Who the commits are by in the copy. Without AUTHOR_FROM every commit is;
+# with it, only those by these email addresses.
+# AUTHOR="name <id+name@users.noreply.github.com>"
+# AUTHOR_FROM="old@example.com"
+
+# Files or folders left out of every version.
+# DROP="docs"
+
+# Text replaced in every file and commit message (upper/lower case ignored),
+# in this order. Nothing after => removes the text.
+# REPLACE="old name=>new name"
+
+# Versions before this commit show its README.md instead of their own.
+# README_FROM="commit id"
+RULES
+  chmod 600 "$path"
+}
+
+# Rebuild <branch> of <dir> by the rules into the bare repository <out>, then
+# check that nothing the rules leave out is still there.
+build_clean_copy() {
+  python3 - "$@" <<'PY'
+import re
+import subprocess
+import sys
+
+source, branch, out, rules_path = sys.argv[1:5]
+GIT = ["git", "-c", "safe.directory=*"]
+
+
+def git(repo, *args, data=None):
+    return subprocess.run(GIT + ["-C", repo, *args], input=data, stdout=subprocess.PIPE, check=True).stdout
+
+
+rules = {"AUTHOR": [], "AUTHOR_FROM": [], "DROP": [], "REPLACE": [], "README_FROM": []}
+with open(rules_path, encoding="utf-8") as handle:
+    for number, line in enumerate(handle, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        found = re.fullmatch(r'(\w+)="(.*)"', line)
+        if not found or found[1] not in rules or not found[2]:
+            sys.exit(f"{rules_path}, line {number}: not a rule")
+        rules[found[1]].append(found[2])
+for key in ("AUTHOR", "README_FROM"):
+    if len(rules[key]) > 1:
+        sys.exit(f"{rules_path}: {key} can be given only once")
+if rules["AUTHOR"] and not re.fullmatch(r"[^<>]+ <[^<> ]+>", rules["AUTHOR"][0]):
+    sys.exit(f'{rules_path}: AUTHOR is "name <email>"')
+if rules["AUTHOR_FROM"] and not rules["AUTHOR"]:
+    sys.exit(f"{rules_path}: AUTHOR_FROM needs an AUTHOR")
+
+author = rules["AUTHOR"][0].encode() if rules["AUTHOR"] else None
+senders = {email.encode().lower() for email in rules["AUTHOR_FROM"]}
+drops = [path.strip("/").encode() for path in rules["DROP"]]
+swaps = []
+for rule in rules["REPLACE"]:
+    old, arrow, new = rule.partition("=>")
+    if not arrow or not old:
+        sys.exit(f'{rules_path}: REPLACE is "old=>new"')
+    swaps.append((re.compile(re.escape(old.encode()), re.I), new.encode()))
+pin = readme = None
+if rules["README_FROM"]:
+    pin = git(source, "rev-parse", "--verify", rules["README_FROM"][0] + "^{commit}").strip()
+    readme = git(source, "show", pin.decode() + ":README.md")
+    if subprocess.run(GIT + ["-C", source, "merge-base", "--is-ancestor", pin.decode(), branch]).returncode:
+        sys.exit(f"{rules_path}: README_FROM is not in {branch}")
+
+
+def left_out(path):
+    return any(path == drop or path.startswith(drop + b"/") for drop in drops)
+
+
+def clean(data):
+    if b"\0" not in data:  # never inside a binary file
+        for old, new in swaps:
+            data = old.sub(lambda _match, new=new: new, data)
+    return data
+
+
+def unquote(path):
+    if not path.startswith(b'"'):
+        return path
+    plain = {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"v": b"\v"}
+    return re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m[1], 8)]) if len(m[1]) == 3 else plain.get(m[1], m[1]), path[1:-1])
+
+
+subprocess.run(["git", "init", "-q", "--bare", "-b", branch, out], check=True)
+export = subprocess.Popen(GIT + ["-C", source, "fast-export", "--show-original-ids", "--signed-tags=strip", "refs/heads/" + branch], stdout=subprocess.PIPE)
+load = subprocess.Popen(["git", "-C", out, "fast-import", "--quiet"], stdin=subprocess.PIPE)
+read, write = export.stdout, load.stdin.write
+
+
+def block(line):
+    data = clean(read.read(int(line[5:])))
+    return b"data %d\n" % len(data) + data
+
+
+parents = {}  # a commit left empty -> the commit before it
+
+
+def real(mark):
+    while mark in parents:
+        mark = parents[mark]
+    return mark
+
+
+first, pinned, emptied = True, pin is None, 0
+line = read.readline()
+while line:
+    if not line.startswith(b"commit "):
+        if line.startswith(b"data "):
+            write(block(line))
+        elif line.startswith(b"from "):
+            write(b"from " + real(line[5:].strip()) + b"\n")
+        elif not line.startswith(b"original-oid "):
+            write(line)
+        line = read.readline()
+        continue
+    head, changes, had, mark, parent, merge, here = [line], [], False, None, None, False, False
+    line = read.readline()
+    while line and not re.match(rb"(commit|blob|reset|tag|done)\b", line):
+        if line.startswith(b"mark "):
+            mark = line[5:].strip()
+            head.append(line)
+        elif line.startswith(b"original-oid "):
+            here = line.split()[1] == pin
+        elif line.startswith(b"data "):
+            head.append(block(line))
+        elif line.startswith(b"from "):
+            parent = real(line[5:].strip())
+            head.append(b"from " + parent + b"\n")
+        elif line.startswith(b"merge "):
+            merge = True
+            head.append(b"merge " + real(line[6:].strip()) + b"\n")
+        elif line.startswith((b"M ", b"D ")):
+            had = True
+            path = unquote(line.rstrip(b"\n").split(b" ", 3 if line[:1] == b"M" else 1)[-1])
+            if not left_out(path) and (pinned or here or path != b"README.md"):
+                changes.append(line)
+        elif line.startswith((b"author ", b"committer ")):
+            role, _, rest = line.partition(b" ")
+            email = rest[rest.rindex(b"<") + 1:rest.rindex(b">")].lower()
+            if author and (not senders or email in senders):
+                line = role + b" " + author + rest[rest.rindex(b">") + 1:]
+            head.append(line)
+        elif line.startswith(b"encoding "):
+            head.append(line)
+        elif line.strip():
+            sys.exit(f"Unexpected line from git fast-export: {line[:60]!r}")
+        line = read.readline()
+    pinned = pinned or here
+    if first and pin and not left_out(b"README.md"):
+        body = clean(readme)
+        changes.append(b"M 100644 inline README.md\ndata %d\n" % len(body) + body + b"\n")
+    first = False
+    if had and not changes and parent and not merge:
+        parents[mark] = parent
+        emptied += 1
+        continue
+    write(b"".join(head) + b"".join(changes) + b"\n")
+load.stdin.close()
+if export.wait() or load.wait():
+    sys.exit("Building the copy failed")
+
+# Look at the result itself, not at what the filter meant to do.
+objects = [entry.split(b" ", 1) for entry in git(out, "rev-list", "--objects", branch).splitlines()]
+kept = sorted({entry[1].decode("utf-8", "replace") for entry in objects if len(entry) > 1 and left_out(entry[1])})
+if kept:
+    sys.exit("Still in the copy: " + ", ".join(kept[:5]))
+everything = git(out, "cat-file", "--batch", data=b"\n".join(entry[0] for entry in objects) + b"\n") if swaps else b""
+for old, new in swaps:
+    if not old.search(new) and old.search(everything):
+        sys.exit("Still in the copy (in a file name, an author, or a binary file): " + rules["REPLACE"][[s[0] for s in swaps].index(old)].partition("=>")[0])
+count = int(git(out, "rev-list", "--count", branch))
+print(f"Cleaned copy: {count} commits" + (f" ({emptied} left out: nothing in them is kept)" if emptied else ""))
+PY
+}
+
+publish_copy() {
+  local dir="$1"
+  local repo_name="${2:-}"
+  local dry_run="$3" force="$4"
+  local branch="$DEFAULT_BRANCH"
+  local rules work url new old lease
+  local -a source=()
+
+  [[ -d "$dir" ]] || die "Local folder not found: $dir"
+  git -c safe.directory='*' -C "$dir" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null \
+    || die "$dir has no branch $branch"
+  if mapfile -t source < <(repo_from_origin "$(git -c safe.directory='*' -C "$dir" remote get-url origin 2>/dev/null)" 2>/dev/null); then
+    repo_name="${repo_name:-${source[1]:-}}"
+  fi
+  repo_name="${repo_name:-$(repo_name_from_dir "$dir")}"
+  if [[ "${source[0]:-}" == "$GITHUB_OWNER" && "${source[1]:-}" == "$repo_name" ]]; then
+    die "$GITHUB_OWNER/$repo_name is the origin of $dir: a copy goes to another account (--account) or repo name"
+  fi
+
+  rules="$(copy_rules_file "$repo_name")"
+  if [[ ! -f "$rules" ]]; then
+    write_copy_rules_template "$rules"
+    die "No rules yet for $GITHUB_OWNER/$repo_name: set them in $rules, then run this again"
+  fi
+
+  work="$(mktemp -d)"
+  TMP_PATHS+=( "$work" )
+  build_clean_copy "$dir" "$branch" "$work/copy.git" "$rules"
+  new="$(git -C "$work/copy.git" rev-parse "$branch")"
+
+  url="https://github.com/${GITHUB_OWNER}/${repo_name}.git"
+  git_env
+  if repo_exists "$repo_name"; then
+    old="$(run git ls-remote "$url" "refs/heads/$branch" | cut -f1)"
+  else
+    old=""
+    if [[ "$dry_run" == 1 ]]; then
+      printf 'Dry run: would create %s/%s (%s) and push %s\n' "$GITHUB_OWNER" "$repo_name" "$DEFAULT_VISIBILITY" "${new:0:7}"
+      return 0
+    fi
+    create_repo "$repo_name" "$DEFAULT_VISIBILITY"
+  fi
+
+  if [[ "$old" == "$new" ]]; then
+    printf '%s/%s is up to date (%s)\n' "$GITHUB_OWNER" "$repo_name" "${new:0:7}"
+    return 0
+  fi
+  if [[ -n "$old" ]] && ! git -C "$work/copy.git" merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
+    [[ "$force" == 1 ]] || die "$GITHUB_OWNER/$repo_name ($branch at ${old:0:7}) has commits this copy does not: the rules or the history changed, or someone pushed there. Look first; --force replaces it"
+  fi
+  if [[ "$dry_run" == 1 ]]; then
+    printf 'Dry run: would push %s to %s/%s (now %s)\n' "${new:0:7}" "$GITHUB_OWNER" "$repo_name" "${old:-empty}"
+    return 0
+  fi
+  # The lease: only if the branch is still where it was a moment ago.
+  lease="--force-with-lease=${branch}:${old}"
+  if [[ "$force" == 1 ]]; then
+    run git -C "$work/copy.git" push "$lease" "$url" "$branch:$branch"
+  else
+    run git -C "$work/copy.git" push "$url" "$branch:$branch"
+  fi
+  printf 'Published %s to %s/%s (%s)\n' "$dir" "$GITHUB_OWNER" "$repo_name" "${new:0:7}"
+}
+
 # Pull -a/--account out of the arguments wherever it appears.
 parse_global_options() {
   ARGS=()
@@ -1236,6 +1500,22 @@ main() {
       load_config
       [[ $# -ge 2 ]] || die "Usage: $SCRIPT_NAME push <dir> [repo] [branch] [visibility]"
       push_local_repo "${2}" "${3:-}" "${4:-}" "${5:-$DEFAULT_VISIBILITY}"
+      ;;
+    publish-copy)
+      require_commands
+      load_config
+      local -a names=()
+      local arg dry_run=0 force=0
+      for arg in "${@:2}"; do
+        case "$arg" in
+          --dry-run) dry_run=1 ;;
+          --force) force=1 ;;
+          -*) die "Unknown option: $arg" ;;
+          *) names+=( "$arg" ) ;;
+        esac
+      done
+      [[ ${#names[@]} -ge 1 && ${#names[@]} -le 2 ]] || die "Usage: $SCRIPT_NAME publish-copy <dir> [repo] [--dry-run] [--force]"
+      publish_copy "${names[0]}" "${names[1]:-}" "$dry_run" "$force"
       ;;
     rename)
       require_commands

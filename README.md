@@ -140,6 +140,7 @@ hold a token).
 ./github-manager.sh list
 ./github-manager.sh create /home/user/github/myapp myapp private
 ./github-manager.sh push /home/user/github/myapp
+./github-manager.sh --account work publish-copy /home/user/github/myapp --dry-run
 ./github-manager.sh rename /home/user/github/myapp myapp-new
 ./github-manager.sh sync-name /home/user/github/myapp
 ./github-manager.sh private myapp
@@ -168,6 +169,7 @@ Local git and browsing:
 
 - `create` ensures the repo exists and points the local directory at the GitHub remote
 - `push` ensures the repo exists, sets `origin`, and pushes the current branch
+- `publish-copy` pushes a cleaned copy of the history to another account (see [Cleaned copies](#cleaned-copies)) and leaves the folder and its `origin` alone
 - `rename` renames the remote repo and updates local `origin`
 - `sync-name` renames the remote repo to match the local folder name
 - `private` / `public` change the visibility of an existing repository
@@ -181,6 +183,33 @@ Local git and browsing:
 - `releases` lists GitHub releases with draft/prerelease flags
 - Every command prints the underlying `git`/`curl` call (prefixed with `$`) to stderr before running it, so piped output stays clean; the token is shown as `***` and askpass auth as `GIT_ASKPASS=<token-helper>`
 - `clone`, `pull`, `fetch`, and the local forms of `branches`/`tags`/`log` work without a config file for public repos; the token is only handed to Git for `https://github.com/` remotes
+
+## Cleaned copies
+
+`publish-copy` keeps a second version of a repository in another account, for
+example an organization, with another commit author and without some files or
+names, in every version of the history:
+
+```bash
+./github-manager.sh --account work publish-copy ~/github/myapp            # the first time: writes a rules file to fill in
+./github-manager.sh --account work publish-copy ~/github/myapp --dry-run  # builds and checks it, pushes nothing
+./github-manager.sh --account work publish-copy ~/github/myapp            # creates the repo if needed, and pushes
+```
+
+The rules are in `~/.config/git-repo-manager/copies/<owner>/<repo>.conf`:
+
+| Rule | Effect |
+|---|---|
+| `AUTHOR="name <email>"` | the commits are by this author |
+| `AUTHOR_FROM="email"` | only the commits by this address change author (may repeat) |
+| `DROP="path"` | the file or folder is left out of every version (may repeat); commits with nothing else in them go too |
+| `REPLACE="old=>new"` | text replaced in files and commit messages, upper/lower case ignored (may repeat, in order) |
+| `README_FROM="commit"` | versions before this commit show its `README.md` |
+
+- Only commits on `DEFAULT_BRANCH` are published, not uncommitted changes, other branches, or tags.
+- The result is checked before anything is pushed: a dropped path or a replaced text that is still there stops it. Renamed files are matched by the path they had in each version, so give every old path too.
+- The same rules give the same commit ids, so later updates are ordinary pushes. After changing the rules or rewriting the source, `--force` is needed once. GitHub can still show the replaced commits to someone who has their ids; deleting and recreating the repository removes them.
+- Never push the source branch to the copy directly: it brings everything back.
 
 ## Notes
 
